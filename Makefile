@@ -1,0 +1,68 @@
+BOOT_COMMON ?= $(CURDIR)/boot-common
+IMAGES_DIR ?= $(abspath ../buildroot-next/output/images)
+HOST_DIR ?= $(abspath $(IMAGES_DIR)/../host)
+BUILD_DIR ?= $(abspath $(IMAGES_DIR)/../build)
+OUT_DIR ?= $(CURDIR)/build
+CROSS_COMPILE ?= $(HOST_DIR)/bin/riscv64-linux-
+CC = $(CROSS_COMPILE)gcc
+OBJCOPY = $(CROSS_COMPILE)objcopy
+SIZE = $(CROSS_COMPILE)size
+PYTHON ?= python3
+DTC ?= $(HOST_DIR)/bin/dtc
+HOSTCC ?= cc
+
+RECOVERY = $(BOOT_COMMON)/recovery
+ZLIB_DIR ?= $(patsubst %/inflate.c,%,$(firstword $(sort $(wildcard $(BUILD_DIR)/libzlib-*/inflate.c))))
+LIBFDT_DIR ?= $(patsubst %/fdt.c,%,$(firstword $(sort $(wildcard $(BUILD_DIR)/host-dtc-*/libfdt/fdt.c))))
+ZLIB_SOURCES = $(addprefix $(ZLIB_DIR)/,inflate.c inffast.c inftrees.c crc32.c adler32.c zutil.c)
+FDT_SOURCES = $(addprefix $(LIBFDT_DIR)/,fdt.c fdt_ro.c fdt_check.c fdt_rw.c fdt_wip.c fdt_overlay.c)
+SOURCES = start.S main.c nand.c boot_logo.c $(RECOVERY)/runtime.c $(RECOVERY)/dram.c \
+          $(RECOVERY)/display.c maintenance.c sha256.c touch.c touch-io.c \
+          $(BOOT_COMMON)/ch32_flash.c $(BOOT_COMMON)/swio.c \
+          payload.c payload-string.c payload-data.S $(ZLIB_SOURCES) $(FDT_SOURCES)
+HEADERS = $(wildcard *.h $(RECOVERY)/*.h $(BOOT_COMMON)/*.h $(ZLIB_DIR)/*.h $(LIBFDT_DIR)/*.h)
+
+CFLAGS = -march=rv64imac_zicsr_zifencei -mabi=lp64 -mcmodel=medany -Os \
+         -g -ffreestanding -fno-builtin -fno-stack-protector -fno-pic \
+         -fno-unwind-tables -fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections
+BOOT_CPPFLAGS = -I$(BOOT_COMMON) -I$(ZLIB_DIR) -I$(LIBFDT_DIR) -DZ_SOLO -DZ_TESTW=0 -DSRGNBOOT_C8
+LDFLAGS = -nostdlib -static -no-pie -Wl,--gc-sections,--build-id=none
+TEST_CFLAGS = -Wall -Wextra -Werror -I. -I$(BOOT_COMMON) -I$(HOST_DIR)/include
+TEST_LDFLAGS = -L$(HOST_DIR)/lib -Wl,-rpath,$(HOST_DIR)/lib
+
+.PHONY: all test clean
+all: $(OUT_DIR)/srgnboot.bin
+
+$(OUT_DIR):
+	mkdir -p $@
+
+$(OUT_DIR)/handoff.dtbo: handoff.dts | $(OUT_DIR)
+	$(DTC) -q -@ -I dts -O dtb -o $@ $<
+
+$(OUT_DIR)/srgnboot.elf: $(SOURCES) $(HEADERS) $(OUT_DIR)/handoff.dtbo $(RECOVERY)/link.ld Makefile
+	$(CC) $(CFLAGS) $(BOOT_CPPFLAGS) $(EXTRA_CPPFLAGS) -Wa,-I,$(OUT_DIR) $(LDFLAGS) \
+		-Wl,--defsym=__logo_max=65536,-T,$(RECOVERY)/link.ld,-Map,$(OUT_DIR)/srgnboot.map -o $@ $(SOURCES)
+	$(SIZE) $@
+
+$(OUT_DIR)/srgnboot.raw: $(OUT_DIR)/srgnboot.elf
+	$(OBJCOPY) -O binary $< $@
+
+$(OUT_DIR)/srgnboot.bin: $(OUT_DIR)/srgnboot.raw $(RECOVERY)/egon.py
+	$(PYTHON) $(RECOVERY)/egon.py --nm $(CROSS_COMPILE)nm --logo-elf $(OUT_DIR)/srgnboot.elf $< $@
+
+test: $(OUT_DIR)/srgnboot.bin
+	$(HOSTCC) $(TEST_CFLAGS) -ffunction-sections -fdata-sections $(TEST_LDFLAGS) -Wl,--gc-sections \
+		-o $(OUT_DIR)/test-logo tests/test_logo.c boot_logo.c payload.c -lfdt -lz
+	$(OUT_DIR)/test-logo $(OUT_DIR)/srgnboot.bin
+	$(HOSTCC) $(TEST_CFLAGS) -Wa,-I,$(OUT_DIR) $(TEST_LDFLAGS) -o $(OUT_DIR)/test-payload \
+		tests/test_payload.c payload.c payload-data.S -lfdt -lz
+	$(OUT_DIR)/test-payload $(IMAGES_DIR)
+	$(HOSTCC) $(TEST_CFLAGS) $(TEST_LDFLAGS) -o $(OUT_DIR)/test-touch tests/test_touch.c touch.c sha256.c -lfdt
+	$(OUT_DIR)/test-touch $(IMAGES_DIR)/dtbs.itb
+	$(HOSTCC) $(TEST_CFLAGS) -o $(OUT_DIR)/test-touch-i2c tests/test_touch_i2c.c
+	$(OUT_DIR)/test-touch-i2c
+	HOST_DIR="$(HOST_DIR)" IMAGES_DIR="$(IMAGES_DIR)" $(PYTHON) tests/test_maintenance.py
+
+clean:
+	$(RM) $(addprefix $(OUT_DIR)/,handoff.dtbo srgnboot.bin srgnboot.raw srgnboot.elf srgnboot.map \
+		test-payload test-touch test-touch-i2c test-logo)

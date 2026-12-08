@@ -1,0 +1,113 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+#include <libfdt.h>
+#include "touch.h"
+#include "touch-io.h"
+#include "sha256.h"
+#include "payload.h"
+#include "ch32_platform.h"
+#include "swio.h"
+#include "ch32_flash.h"
+
+#define VERSION_RETRY_US 20000
+
+static uint32_t version(const uint8_t *record)
+{
+    uint32_t value;
+    if (memcmp(record, "TKV1", 4) || memcmp(record + 8, "FR4", 4))
+        return 0;
+    memcpy(&value, record + 4, sizeof(value));
+    return value == UINT32_MAX ? 0 : value;
+}
+
+static uint32_t installed_version(bool *responded)
+{
+    uint8_t record[TOUCH_VERSION_SIZE];
+    for (unsigned i = 0; i < 3; ++i) {
+        if (i)
+            delay_us(VERSION_RETRY_US);
+        if (falcon_touch_read_record(record)) {
+            *responded = true;
+            uint32_t v = version(record);
+            if (v)
+                return v;
+        }
+    }
+    return 0;
+}
+
+static bool program(const uint8_t *image, unsigned size)
+{
+    bool ok = ch32_flash_begin();
+    for (unsigned i = 0; i < size && ok; i += CH32_FLASH_PAGE_SIZE) {
+        uint8_t page[CH32_FLASH_PAGE_SIZE];
+        unsigned n = size - i < sizeof(page) ? size - i : sizeof(page);
+        ok = ch32_flash_read_page(CH32_FLASH_BASE + i, page);
+        if (ok && memcmp(page, image + i, n)) {
+            /* Keep the suffix outside the image on the final erase page. */
+            memcpy(page, image + i, n);
+            ok = ch32_flash_page(CH32_FLASH_BASE + i, page);
+        }
+    }
+    bool closed = ch32_flash_end();
+    bool restarted = ch32_link_restart();
+    swio_release();
+    return ok && closed && restarted;
+}
+
+int falcon_touch_check(const void *fit)
+{
+    int length, alg_len, digest_len;
+    int node = fdt_path_offset(fit, "/images/touch-fr4");
+    int hash = node >= 0 ? fdt_subnode_offset(fit, node, "hash") : -1;
+    const char *error = "TOUCH IMAGE ERROR";
+    if (hash < 0)
+        goto fail;
+    const char *alg = fdt_getprop(fit, hash, "algo", &alg_len);
+    const uint8_t *expected = fdt_getprop(fit, hash, "value", &digest_len);
+    const uint8_t *image = fdt_getprop(fit, node, "data", &length);
+    if (!image || length <= TOUCH_VERSION_SIZE || length > (int)CH32_FLASH_SIZE ||
+        (length & 3) || !expected || digest_len != 32 ||
+        !alg || alg_len != sizeof("sha256") || memcmp(alg, "sha256", alg_len))
+        goto fail;
+    uint32_t target = version(image + length - TOUCH_VERSION_SIZE);
+    uint8_t actual[32];
+    sha256(image, length, actual);
+    if (!target || memcmp(actual, expected, sizeof(actual)))
+        goto fail;
+
+    falcon_touch_bus_init();
+    bool responded = false;
+    uint32_t current = installed_version(&responded);
+    if (!current) {
+        /* A wedged I²C transaction or a late-starting application may recover
+         * after reset without entering flash programming mode. */
+        swio_reset_target();
+        delay_us(VERSION_RETRY_US);
+        current = installed_version(&responded);
+    }
+    if (current >= target) {
+        falcon_payload_mark("touch-current");
+        return 0;
+    }
+    error = "TOUCH WRITE ERROR";
+    uint32_t id = 0;
+    if (!ch32_link_connect(&id)) {
+        if (responded || id)
+            goto fail;
+        falcon_touch_status("NO TouchPad!", "Please press key or touch to continue........");
+        return -1;
+    }
+    falcon_touch_status("TOUCH UPDATE", NULL);
+    if (!program(image, length))
+        goto fail;
+    delay_us(VERSION_RETRY_US);
+    error = "TOUCH RESTART ERROR";
+    if (installed_version(&responded) != target)
+        goto fail;
+    falcon_touch_status("TOUCH UPDATED", NULL);
+    return 0;
+fail:
+    falcon_touch_status(error, NULL);
+    delay_us(5000000);
+    return -1;
+}

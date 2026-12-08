@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/dts-v1/;
+/plugin/;
+
+&{/} {
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		srgnboot_memory: splash-fb@43a00000 {
+			reg = <0x43a00000 0xe2000>;
+		};
+	};
+};
+
+&{/chosen} {
+	#address-cells = <1>;
+	#size-cells = <1>;
+	ranges;
+	srgn,keep-boot-display;
+
+	/* simpledrm has no indexed mode. Keep DE2 scanning until native KMS commits. */
+	srgnboot_fb: framebuffer@43a01000 {
+		compatible = "rhodesisland,epass-c8-framebuffer";
+		reg = <0x43a01000 0xe1000>, <0x43a00c00 0x400>;
+		reg-names = "pixels", "palette";
+		memory-region = <&srgnboot_memory>;
+		width = <720>;
+		height = <1280>;
+		stride = <720>;
+		format = "c8";
+		/* Byte range followed by OpenSBI, Linux and visible C8 indices. */
+		srgn,boot-progress = <0 0 0 0 0>;
+		srgn,userspace-ink = <0>;
+	};
+};
+
+&{/soc/mixer@5100000} {
+	sunxi-iova-premap = /bits/ 64 <0x43a00000 0xe2000>;
+	srgn,boot-framebuffer = <&srgnboot_fb>;
+};
