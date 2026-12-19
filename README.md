@@ -8,29 +8,29 @@ SRAM 中运行，初始化 DDR2，探测 BMC 维护请求，在正常启动时�
 
 在工作区根目录运行以下命令。默认使用 `buildroot-next/output` 的 RISC-V
 工具链、dtc、zlib、libfdt 和 `ch32-touch.bin`。可用 `IMAGES_DIR` 指定其他
-输出树的镜像目录，或用 `TOUCH_IMAGE` 指定触控固件。产物位于 `packages/srgnboot/build/`。
+输出树的镜像目录，或用 `TOUCH_IMAGE` 指定触控固件。产物位于 `srgnboot/build/`。
 
 ```sh
-make -j8 -C packages/srgnboot
+make -j8 -C srgnboot
 ```
 
 源码入口为 [main.c](main.c)。若单独取出此目录，使用 GNU RISC-V GCC
 和 binutils、dtc、Python 3，以及已配置的 zlib 源码树和 libfdt 源码。
 
 ```sh
-make -j8 -C packages/srgnboot CROSS_COMPILE=riscv64-linux-gnu- DTC=dtc \
+make -j8 -C srgnboot CROSS_COMPILE=riscv64-linux-gnu- DTC=dtc \
     ZLIB_DIR=/path/to/zlib LIBFDT_DIR=/path/to/dtc/libfdt
 ```
 
 DDR、显示和 CH32 编程的共用源码位于 [boot-common](boot-common/)。
-在已有完整发布镜像的工作树中，`make -j8 -C packages/srgnboot test` 可运行 eGON /
+在已有完整发布镜像的工作树中，`make -j8 -C srgnboot test` 可运行 eGON /
 C8 Logo 边界、充电动画与按键、FIT 装载、触控固件、GPIO I²C 及维护协议测试。
-`make -j8 -C packages/srgnboot preview` 使用主机编译器和 FFmpeg 从
+`make -j8 -C srgnboot preview` 使用主机编译器和 FFmpeg 从
 [animation.c](animation.c) 生成十秒预览 `build/preview.mp4`。
 
 Buildroot 仍提供 `srgnboot` 构建入口。更新发布镜像并重新嵌入 BMC 应用时，
 先在 `buildroot-next/local.mk` 中指定
-`SRGNBOOT_OVERRIDE_SRCDIR = $(abspath $(TOPDIR)/../packages/srgnboot)` 和配套的
+`SRGNBOOT_OVERRIDE_SRCDIR = $(abspath $(TOPDIR)/../srgnboot)` 和配套的
 `EPASS_BMC_FIRMWARE_OVERRIDE_SRCDIR`，再从工作区根目录执行以下命令。
 
 ```sh
@@ -115,7 +115,7 @@ BootROM 通过 SPI0 把组合 eGON 一次读到 SRAM `0x20000`。Logo 是一个�
 
 BMC 在 `+0x80` 开始的 768 字节区域填入 bootinfo。该区域位于固定入口之后，
 签名和长度位于 `+0x78`。板级信息与 Logo 都计入 BootROM 校验和。
-字段、扩展方式和 Linux 读取入口见[启动说明](../../buildroot-next/README.md#关机充电)。
+字段、扩展方式和 Linux 读取入口见[启动说明](https://github.com/rhodesepass/next-doc/blob/main/boot-and-images.md#bmc-启动信息)。
 
 UART 的 `logo-custom-c8`、`logo-bios-c8`、`logo-bad-bios-c8` 分别表示
 在文字画面中显示自定义图、仅显示文字，以及自定义图无效时仅显示文字。
@@ -153,4 +153,4 @@ USB 工具将首级副本标记为 `eGON.FEL`，初始化 DDR 返回 ROM 后写�
 Mostima 信箱，再调用 `0x20064` 进入 [DFU](dfu.c)。无线维护从正常启动入口
 探测 SPI0 请求，收到请求后直接通告阶段 2，支持[批量传输](ota.c)。
 首次切换协议须先单独更新 BMC 并重启。两条路径共用[分区与回读逻辑](flash.c)，复用正常启动的页眉和硬件信息。维护时中央显示镜像进度，底部四段黄条按当前镜像接收比例填充。
-见[刷写说明](../../buildroot-next/FLASHING.md)。
+见[刷写说明](https://github.com/rhodesepass/next-doc/blob/main/flashing.md)。

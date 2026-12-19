@@ -1,5 +1,5 @@
 BOOT_COMMON ?= $(CURDIR)/boot-common
-IMAGES_DIR ?= $(abspath ../../buildroot-next/output/images)
+IMAGES_DIR ?= $(abspath ../buildroot-next/output/images)
 HOST_DIR ?= $(abspath $(IMAGES_DIR)/../host)
 BUILD_DIR ?= $(abspath $(IMAGES_DIR)/../build)
 OUT_DIR ?= $(CURDIR)/build
