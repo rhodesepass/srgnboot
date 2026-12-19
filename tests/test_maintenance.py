@@ -10,7 +10,7 @@ import unittest
 
 
 SRC = Path(__file__).resolve().parents[1]
-IMAGES = Path(os.environ.get("IMAGES_DIR", SRC.parents[1] / "buildroot-next/output/images"))
+IMAGES = Path(os.environ.get("IMAGES_DIR", SRC.parent / "buildroot-next/output/images"))
 HOST = Path(os.environ.get("HOST_DIR", IMAGES.parent / "host"))
 
 

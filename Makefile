@@ -80,6 +80,8 @@ test: all
 	$(OUT_DIR)/test-animation
 	$(HOSTCC) $(TEST_CFLAGS) -o $(OUT_DIR)/test-charge tests/test_charge.c
 	$(OUT_DIR)/test-charge
+	$(HOSTCC) $(TEST_CFLAGS) -O2 -Wno-sign-compare -o $(OUT_DIR)/test-charge-display tests/test_charge_display.c
+	$(OUT_DIR)/test-charge-display
 	$(HOSTCC) $(TEST_CFLAGS) -ffunction-sections -fdata-sections $(TEST_LDFLAGS) -Wl,--gc-sections \
 		-o $(OUT_DIR)/test-logo tests/test_logo.c boot_logo.c payload.c gunzip.c -lfdt -lz
 	$(OUT_DIR)/test-logo $(OUT_DIR)/srgnboot.bin
@@ -106,4 +108,4 @@ $(OUT_DIR)/preview.mp4: tests/preview.c animation.c animation.h | $(OUT_DIR)
 
 clean:
 	$(RM) $(addprefix $(OUT_DIR)/,payload.bin late.o animation.o handoff.dtbo touch-meta.h srgnboot.bin srgnboot.raw srgnboot.elf srgnboot.map \
-		preview preview.mp4 test-animation test-charge test-payload test-touch test-touch-i2c test-logo test-flash)
+		preview preview.mp4 test-animation test-charge test-charge-display test-payload test-touch test-touch-i2c test-logo test-flash)
