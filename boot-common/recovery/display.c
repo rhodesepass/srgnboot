@@ -800,16 +800,25 @@ static void splash_dphy_on(struct splash_panel *p)
 
 /* ---- panel ------------------------------------------------------------ */
 
-static int splash_panel_init(struct splash_panel *p, void (*sleep_out_work)(void))
+static void panel_wait(unsigned ms, void (*work)(void))
+{
+	u64 until = counter_ticks() + (u64)ms * 24000;
+	if (work)
+		work();
+	while (counter_ticks() < until)
+		;
+}
+
+static int splash_panel_init(struct splash_panel *p, const struct panel_tasks *work)
 {
 	const u8 *seq = p->init;
 	int left = p->init_len;
 
 	/* reset pulse, st7703 style: assert >10ms, deassert, wait >15ms */
 	pio_set_output(p->rst_bank, p->rst_pin, 0);	/* active low */
-	mdelay(12);
+	panel_wait(12, work ? work->reset_low : NULL);
 	pio_set_output(p->rst_bank, p->rst_pin, 1);
-	mdelay(18);
+	panel_wait(18, work ? work->reset_high : NULL);
 
 	/* srgn,init-sequence = [delay_ms len payload...]* */
 	while (left >= 2) {
@@ -825,13 +834,9 @@ static int splash_panel_init(struct splash_panel *p, void (*sleep_out_work)(void
 			printf("srgn_splash: DCS write %02x failed\n", seq[2]);
 			return -1;
 		}
-		if (sleep_out_work && len == 1 && seq[2] == 0x11 && delay >= 120) {
-			/* The panel times Sleep Out independently of the NAND controller. */
-			u64 until = counter_ticks() + (u64)delay * 24000;
-			sleep_out_work();
-			while (counter_ticks() < until)
-				;
-		} else if (delay)
+		if (work && len == 1 && seq[2] == 0x11 && delay >= 120)
+			panel_wait(delay, work->sleep_out);
+		else if (delay)
 			mdelay(delay);
 
 		seq += 2 + len;
@@ -933,7 +938,7 @@ static bool WaitForScan(void)
     return !timeout;
 }
 
-static bool panel_start(uintptr_t framebuffer, const u32 *palette, void (*sleep_out_work)(void),
+static bool panel_start(uintptr_t framebuffer, const u32 *palette, const struct panel_tasks *work,
                         unsigned format)
 {
     struct splash_panel panel = {
@@ -962,7 +967,7 @@ static bool panel_start(uintptr_t framebuffer, const u32 *palette, void (*sleep_
     splash_tcon_setup(&panel);
     splash_dsi_setup(&panel);
     splash_dphy_on(&panel);
-    if (splash_panel_init(&panel, sleep_out_work)) {
+    if (splash_panel_init(&panel, work)) {
         epass_panel_stop();
         return false;
     }
@@ -999,9 +1004,9 @@ bool epass_panel_start(uintptr_t framebuffer)
 
 #ifdef SRGNBOOT_C8
 bool epass_panel_start_c8(uintptr_t framebuffer, const u32 palette[256],
-                          void (*sleep_out_work)(void))
+                          const struct panel_tasks *work)
 {
-    return panel_start(framebuffer, palette, sleep_out_work, MIXER_FBFMT_C8);
+    return panel_start(framebuffer, palette, work, MIXER_FBFMT_C8);
 }
 
 bool ChargeStart(uintptr_t fb)

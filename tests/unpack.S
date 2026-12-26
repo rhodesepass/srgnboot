@@ -15,9 +15,16 @@
 _start:
     li gp, TEST_GP
     li sp, 0x40000
+#ifdef TEST_RESCUE
+    li a0, 0x20000
+    lw a1, 0x48(a0)
+    lw t0, 0x44(a0)
+    add a0, a0, t0
+#else
     li a0, TEST_PACKED
     lw a1, 0(a0)
     addi a0, a0, 4
+#endif
     li a2, 0x43000000
     li a3, TEST_SIZE
     li t0, TEST_UNPACK

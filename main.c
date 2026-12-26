@@ -239,21 +239,75 @@ void falcon_dram_for_fel(void)
 #endif
 }
 
+#ifdef SRGNBOOT_UNIFIED
+/* No .late functions (including string helpers) are available yet. */
+static bool rescue_requested(const char *info)
+{
+    static const char key[] = "rescue_reason=";
+    for (unsigned i = 0; i + sizeof(key) <= SRGN_BOOTINFO_SIZE && info[i]; ++i) {
+        if (i && info[i - 1] != '\n')
+            continue;
+        unsigned j = 0;
+        while (j < sizeof(key) - 1 && info[i + j] == key[j])
+            ++j;
+        if (j == sizeof(key) - 1 && info[i + j] && info[i + j] != '\n')
+            return true;
+    }
+    return false;
+}
+
+static void rescue_start(void)
+{
+    const volatile u32 *egon = (const volatile u32 *)0x20000;
+    u32 total = egon[4], offset = egon[17], length = egon[18], size = egon[19];
+    u32 *bridge = (void *)0x41000000;
+    if (egon[16] == 0x31425652 && total <= 0x1e000 && offset >= 0x60 && offset < total &&
+        length && length <= total - offset && size >= 36 && size <= 32768 &&
+        falcon_gunzip((const void *)(0x20000UL + offset), length, bridge, size) == (int)size &&
+        bridge[8] == 0x31435352) {
+        cache_publish();
+        ((void (*)(void))0x4100001cUL)();
+    }
+    __asm__ volatile("csrw 0x7c1, zero; fence.i; jr %0" :: "r"(0x20UL) : "memory");
+    __builtin_unreachable();
+}
+#endif
+
 static void read_sid(u32 sid[4])
 {
     for (unsigned i = 0; i < 4; ++i)
         sid[i] = readl(SID_CHIP_ID + i * sizeof(sid[0]));
 }
 
-static bool start_display(unsigned dram_mib, bool live)
+#ifdef SRGNBOOT_UNIFIED
+/* Scratch is reused for CH32 and FIT reads after the frame has been drawn. */
+#define LOGO_BUFFER ((u8 *)0x41000000UL)
+static struct boot_logo_data logo;
+static enum logo_source fetched;
+
+static void fetch_logo(void)
 {
-    const uintptr_t egon = 0x20000;
+    fetched = boot_logo_read(LOGO_BUFFER, &logo);
+}
+#endif
+
+static void draw_screen(void)
+{
     u32 *palette = (void *)LOGO_PALETTE_ADDR;
+#ifdef SRGNBOOT_UNIFIED
+    enum logo_source source = fetched;
+    if (source == LOGO_CUSTOM)
+        source = boot_logo_decode(LOGO_BUFFER, logo.length, palette);
+    if (source != LOGO_CUSTOM)
+        logo = (struct boot_logo_data){0};
+#else
+    const uintptr_t egon = 0x20000;
     enum logo_source source = boot_logo_unpack((const void *)egon, (uintptr_t)__logo_append - egon,
                                                (uintptr_t)__stack_bottom - egon, palette);
+#endif
     u32 sid[4];
     read_sid(sid);
-    screen_colors = boot_screen_draw(palette, source, falcon_model(), dram_mib,
+    screen_colors = boot_screen_draw(palette, source, falcon_model(), 64,
                                      falcon_nand_model(), sid);
     if (falcon_verbose == 1)
         boot_screen_bootinfo(palette, screen_colors, srgn_bootinfo);
@@ -270,9 +324,29 @@ static bool start_display(unsigned dram_mib, bool live)
     falcon_payload_mark(source == LOGO_CUSTOM ? "logo-custom-c8" :
                         source == LOGO_BAD ? "logo-bad-bios-c8" : "logo-bios-c8");
     cache_publish();
+}
+
+static bool start_display(bool bmc_boot, bool live)
+{
+    u32 *palette = (void *)LOGO_PALETTE_ADDR;
+    struct panel_tasks work = {.sleep_out = falcon_prefetch_kernel};
+#ifdef SRGNBOOT_UNIFIED
+    /* A live charge handoff skips panel reset entirely. */
+    if (!live) {
+        work.reset_low = bmc_boot ? fetch_logo : NULL;
+        work.reset_high = draw_screen;
+    } else {
+        if (bmc_boot)
+            fetch_logo();
+        draw_screen();
+    }
+#else
+    (void)bmc_boot;
+    draw_screen();
+#endif
     if (live && ChargeHandoff(LOGO_FB_ADDR, palette)) {
         falcon_prefetch_kernel();
-    } else if (!epass_panel_start_c8(LOGO_FB_ADDR, palette, falcon_prefetch_kernel)) {
+    } else if (!epass_panel_start_c8(LOGO_FB_ADDR, palette, &work)) {
         log_active = false;
         falcon_payload_mark("panel-failed");
         return false;
@@ -305,10 +379,20 @@ void falcon_main(u64 start, unsigned entry_mode)
     if (!entry_mode)
         dram_init();
     cache_enable();
+#ifdef SRGNBOOT_UNIFIED
+    if (!entry_mode && (*(volatile u8 *)0x20028 & 0xf) == 4 && rescue_requested(srgn_bootinfo))
+        rescue_start();
+#endif
     extern u8 __packed[], __late[], __late_end[], __late_bss[], __late_bss_end[];
     unsigned bytes = *(const u32 *)__packed;
     unsigned size = __late_end - __late;
+#ifdef SRGNBOOT_UNIFIED
+    unsigned limit = *(volatile u32 *)0x20044;
+    unsigned start_offset = (uintptr_t)__packed + 4 - 0x20000;
+    if (limit > 0x1e000 || limit < start_offset || bytes > limit - start_offset ||
+#else
     if (bytes > (unsigned)(__logo_append - __packed - 4) ||
+#endif
         falcon_gunzip(__packed + 4, bytes, __late, size) != (int)size)
         falcon_fail("unpack", -1);
     memset(__late_bss, 0, __late_bss_end - __late_bss);
@@ -321,7 +405,6 @@ void falcon_main(u64 start, unsigned entry_mode)
     falcon_fail("qc-entry", -1);
 #endif
     falcon_payload_mark("entry");
-    unsigned dram_mib = 64;
     falcon_payload_mark("ddr");
 
     /* SPI-NAND BROM stamps the media nibble, including for backup copies.
@@ -363,7 +446,7 @@ void falcon_main(u64 start, unsigned entry_mode)
         falcon_fail("nand-init-failed", rc);
     }
     falcon_payload_mark("nand-quad");
-    display_ready = start_display(dram_mib, live);
+    display_ready = start_display(bmc_boot, live);
     if (bmc_boot) {
         /* Retry the charge handoff in this SPL. Do not start touch updates
          * or Linux under an unconfirmed charge power-off deadline. */
@@ -384,6 +467,11 @@ void falcon_main(u64 start, unsigned entry_mode)
         falcon_fail("load-failed", rc);
     void *fdt = (void *)FALCON_DTB_ADDR;
     int node = fdt_path_offset(fdt, "/chosen");
+#ifdef SRGNBOOT_UNIFIED
+    fdt32_t logo_state[] = {cpu_to_fdt32(logo.length), cpu_to_fdt32(logo.crc)};
+    if (fdt_setprop(fdt, node, "srgn,boot-logo", logo_state, sizeof(logo_state)))
+        falcon_payload_mark("logo-handoff-skipped");
+#endif
     fdt32_t touch_state[] = { cpu_to_fdt32(FR4_VERSION), cpu_to_fdt32(touch_actual),
                               cpu_to_fdt32(touch_rc != 0) };
     fdt_setprop(fdt, node, "srgn,touch-version", touch_state, sizeof(touch_state));

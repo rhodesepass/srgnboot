@@ -16,6 +16,9 @@
 #define LOGO_GZIP_MAX     65536u
 
 enum logo_source { LOGO_EMPTY, LOGO_CUSTOM, LOGO_BAD };
+struct boot_logo_data { uint32_t length, crc; };
+enum logo_source boot_logo_read(uint8_t *buffer, struct boot_logo_data *info);
+enum logo_source boot_logo_decode(const uint8_t *data, unsigned size, uint32_t *dest);
 enum boot_ink { BACKGROUND, TEXT, TITLE, SBI_PENDING, LINUX_PENDING, USERSPACE_PENDING, BOOT_INKS };
 struct boot_screen_colors { uint8_t index[BOOT_INKS]; };
 #define BOOT_FOOTER_Y (PANEL_HEIGHT - 80u)

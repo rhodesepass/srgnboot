@@ -93,6 +93,11 @@ void *memset(void *dest, int value, size_t length);
 unsigned long recovery_dram_init(void);
 bool epass_enable_periph_pll(void);
 bool epass_panel_start(uintptr_t framebuffer);
+struct panel_tasks {
+    void (*reset_low)(void);
+    void (*reset_high)(void);
+    void (*sleep_out)(void);
+};
 #ifdef SRGNBOOT_C8
 void ChargeInitPins(void);
 bool ChargeKeyDown(void);
@@ -101,6 +106,6 @@ bool ChargeFlip(uintptr_t fb);
 bool ChargeHandoff(uintptr_t fb, const u32 palette[256]);
 void cache_publish(void);
 bool epass_panel_start_c8(uintptr_t framebuffer, const u32 palette[256],
-                          void (*sleep_out_work)(void));
+                          const struct panel_tasks *work);
 #endif
 void epass_panel_stop(void);

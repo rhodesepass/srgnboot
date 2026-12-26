@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 
 
-def pack_spl(program: bytes, layout=None) -> bytes:
+def pack_spl(program: bytes, layout=None, unified=False) -> bytes:
     header_size = 0x60
     length = (len(program) + header_size + 1023) & ~1023
     if layout:
@@ -27,7 +27,7 @@ def pack_spl(program: bytes, layout=None) -> bytes:
                 layout["__stack_top"] - layout["__stack_bottom"] != 8192 or
                 append + 65536 > limit):
             raise ValueError("linked SRAM layout cannot fit the Logo and stack")
-        length = append
+        length = limit if unified else append
     if not program or length > 128 * 1024:
         raise ValueError("SPL must fit in 128 KiB")
     image = bytearray(length)
@@ -39,11 +39,30 @@ def pack_spl(program: bytes, layout=None) -> bytes:
     return bytes(image)
 
 
+def add_rescue(image, end, bridge):
+    if (not 36 <= len(bridge) <= 32768 or bridge[12:20] != b"EPBRG001" or
+            bridge[24:28] != b"WEB1" or bridge[32:36] != b"RSC1" or
+            any(bridge[i] != 0x6f for i in (0, 4, 8, 20, 28))):
+        raise ValueError("unified srgnboot needs a BootInfo-capable bridge")
+    compressed = gzip.compress(bridge, compresslevel=9, mtime=0)
+    offset = (end + 3) & ~3
+    length = (offset + len(compressed) + 1023) & ~1023
+    if length > len(image):
+        raise ValueError("compressed bridge overlaps srgnboot stack")
+    del image[length:]
+    struct.pack_into("<I", image, 16, length)
+    struct.pack_into("<4sIII", image, 0x30, b"SC8S", length, 0x1e000, 0)
+    struct.pack_into("<4sIII", image, 0x40, b"RVB1", offset, len(compressed), len(bridge))
+    image[offset:offset + len(compressed)] = compressed
+    return offset + len(compressed)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("program", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--payload", type=Path)
+    parser.add_argument("--bridge", type=Path)
     parser.add_argument("--logo-elf", type=Path)
     parser.add_argument("--nm", default="nm")
     args = parser.parse_args()
@@ -52,7 +71,9 @@ if __name__ == "__main__":
         rows = subprocess.check_output([args.nm, "--defined-only", str(args.logo_elf)], text=True)
         symbols = {name: int(value, 16) for value, _, name in
                    (line.split(maxsplit=2) for line in rows.splitlines())}
-    image = bytearray(pack_spl(args.program.read_bytes(), symbols))
+    if args.bridge and (not args.payload or not symbols):
+        parser.error("--bridge requires --payload and --logo-elf")
+    image = bytearray(pack_spl(args.program.read_bytes(), symbols, args.bridge is not None))
     if args.payload:
         data = args.payload.read_bytes()
         if not data or len(data) != symbols["__late_end"] - symbols["__late"]:
@@ -61,10 +82,13 @@ if __name__ == "__main__":
         start = symbols["__packed"] - 0x20000
         end = start + 4 + len(packed)
         if end > len(image):
-            raise ValueError(f"compressed srgnboot exceeds Logo boundary by {end - len(image)} bytes")
+            raise ValueError(f"compressed srgnboot exceeds payload budget by {end - len(image)} bytes")
         struct.pack_into("<I", image, start, len(packed))
         image[start + 4:end] = packed
+        if args.bridge:
+            end = add_rescue(image, end, args.bridge.read_bytes())
         struct.pack_into("<I", image, 12, 0x5f0a6c39)
         struct.pack_into("<I", image, 12, sum(struct.unpack(f"<{len(image)//4}I", image)) & 0xffffffff)
-        print(f"srgnboot SRAM used {end}, spare {len(image)-end}, Logo 65536")
+        budget = 0x1e000 if args.bridge else len(image)
+        print(f"srgnboot SRAM used {end}, image {len(image)}, spare {budget-end}, Logo 65536")
     args.output.write_bytes(image)

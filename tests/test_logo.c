@@ -251,10 +251,20 @@ int main(int argc, char **argv)
     assert(mmap((void *)0x42a00000UL, 65536, PROT_READ | PROT_WRITE,
                 MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED_NOREPLACE, -1, 0) == (void *)0x42a00000UL);
     unsigned base = read_file(argv[1], egon, limit);
-    assert(!memcmp(egon + 4, "eGON.BT0", 8) && !memcmp(egon + 0x30, "SC8L", 4));
+    bool unified = !memcmp(egon + 0x30, "SC8S", 4);
+    assert(!memcmp(egon + 4, "eGON.BT0", 8) && (unified || !memcmp(egon + 0x30, "SC8L", 4)));
     assert(get(egon + 0x10) == base && get(egon + 0x34) == base && !(base & 1023));
-    assert(get(egon + 0x38) == limit && base + LOGO_GZIP_MAX <= limit);
+    assert(get(egon + 0x38) == limit && get(egon + 0x3c) == 0);
     checksum(egon, base);
+    if (unified) {
+        /* Keep the legacy decoder exercised even when the real image is SC8S. */
+        assert(!memcmp(egon + 0x40, "RVB1", 4));
+        base = limit - LOGO_GZIP_MAX;
+        memcpy(egon + 0x30, "SC8L", 4);
+        put(egon + 0x34, base);
+        put(egon + 0x10, base);
+    }
+    assert(base + LOGO_GZIP_MAX <= limit);
     memset(dest, 0x82, LOGO_BYTES);
     assert(boot_logo_unpack(egon, base, limit, dest) == LOGO_EMPTY);
     check_bios(dest);
@@ -273,6 +283,9 @@ int main(int argc, char **argv)
     memset(member + 12, 0, extra);
     put(egon + 0x10, base + LOGO_GZIP_MAX);
     put(egon + 0x3c, LOGO_GZIP_MAX);
+    assert(boot_logo_decode(member, LOGO_GZIP_MAX + 1, dest) == LOGO_BAD);
+    assert(boot_logo_decode(member, LOGO_GZIP_MAX, dest) == LOGO_CUSTOM);
+    assert(!memcmp(dest, raw, LOGO_BYTES));
     assert(boot_logo_unpack(egon, base, limit, dest) == LOGO_CUSTOM);
     assert(!memcmp(dest, raw, LOGO_BYTES));
     check_custom(dest, false);
@@ -284,6 +297,7 @@ int main(int argc, char **argv)
         egon[offset] ^= 1;
     }
     member[LOGO_GZIP_MAX - 8] ^= 1;
+    assert(boot_logo_decode(member, LOGO_GZIP_MAX, dest) == LOGO_BAD);
     assert(boot_logo_unpack(egon, base, limit, dest) == LOGO_BAD);
     n = gzip_raw((const uint8_t *)raw, LOGO_BYTES - 1, member);
     put(egon + 0x10, (base + n + 1023) & ~1023u);
@@ -291,6 +305,7 @@ int main(int argc, char **argv)
     assert(boot_logo_unpack(egon, base, limit, dest) == LOGO_BAD);
     raw[7] = 0x00332211;
     n = gzip_raw((const uint8_t *)raw, LOGO_BYTES, member);
+    assert(boot_logo_decode(member, n, dest) == LOGO_BAD);
     put(egon + 0x10, (base + n + 1023) & ~1023u);
     put(egon + 0x3c, n);
     assert(boot_logo_unpack(egon, base, limit, dest) == LOGO_BAD);

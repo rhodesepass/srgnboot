@@ -11,6 +11,7 @@ PYTHON ?= python3
 DTC ?= $(HOST_DIR)/bin/dtc
 HOSTCC ?= cc
 TOUCH_IMAGE ?= $(IMAGES_DIR)/ch32-touch.bin
+BRIDGE_IMAGE ?=
 
 RECOVERY = $(BOOT_COMMON)/recovery
 ZLIB_DIR ?= $(patsubst %/inflate.c,%,$(firstword $(sort $(wildcard $(BUILD_DIR)/libzlib-*/inflate.c))))
@@ -46,6 +47,19 @@ BOOT_CPPFLAGS += -DSRGNBOOT_PACKED -DZ_U4=unsigned
 SRAM_CFLAGS = -flto=auto
 LINK_SCRIPT = packed.ld
 PACK_DATA = --payload $(OUT_DIR)/payload.bin
+ifneq ($(strip $(BRIDGE_IMAGE)),)
+LATE += logo_spi.c
+BOOT_CPPFLAGS += -DSRGNBOOT_UNIFIED
+PACK_DATA += --bridge $(BRIDGE_IMAGE)
+LAYOUT = unified
+else
+LAYOUT = legacy
+endif
+# A local build may switch between SC8L and SC8S without a clean.
+$(OUT_DIR)/.layout-$(LAYOUT): | $(OUT_DIR)
+	$(RM) $(OUT_DIR)/.layout-*
+	touch $@
+$(OUT_DIR)/late.o $(OUT_DIR)/srgnboot.elf: $(OUT_DIR)/.layout-$(LAYOUT)
 # Only the renderer needs the C906 FPU. Keep the boot ABI and avoid libc/libm.
 $(OUT_DIR)/animation.o: animation.c animation.h Makefile | $(OUT_DIR)
 	$(CC) $(CFLAGS) -march=rv64imafdc_zicsr_zifencei -fno-math-errno \
@@ -75,7 +89,7 @@ $(OUT_DIR)/srgnboot.raw: $(OUT_DIR)/srgnboot.elf
 	$(OBJCOPY) -O binary -R .late $< $@
 	if [ -n "$(PACK_DATA)" ]; then $(OBJCOPY) -O binary -j .late $< $(OUT_DIR)/payload.bin; fi
 
-$(OUT_DIR)/srgnboot.bin: $(OUT_DIR)/srgnboot.raw $(RECOVERY)/egon.py
+$(OUT_DIR)/srgnboot.bin: $(OUT_DIR)/srgnboot.raw $(RECOVERY)/egon.py $(BRIDGE_IMAGE)
 	$(PYTHON) $(RECOVERY)/egon.py $(PACK_DATA) --nm $(CROSS_COMPILE)nm --logo-elf $(OUT_DIR)/srgnboot.elf $< $@
 
 test: all
@@ -88,6 +102,8 @@ test: all
 	$(HOSTCC) $(TEST_CFLAGS) -ffunction-sections -fdata-sections $(TEST_LDFLAGS) -Wl,--gc-sections \
 		-o $(OUT_DIR)/test-logo tests/test_logo.c boot_logo.c payload.c gunzip.c -lfdt -lz
 	$(OUT_DIR)/test-logo $(OUT_DIR)/srgnboot.bin
+	$(HOSTCC) $(TEST_CFLAGS) $(TEST_LDFLAGS) -o $(OUT_DIR)/test-logo-spi tests/test_logo_spi.c -lz
+	$(OUT_DIR)/test-logo-spi
 	$(HOSTCC) $(TEST_CFLAGS) -Wa,-I,$(OUT_DIR) $(TEST_LDFLAGS) -o $(OUT_DIR)/test-payload \
 		tests/test_payload.c payload.c gunzip.c payload-data.S -lfdt -lz
 	$(OUT_DIR)/test-payload $(IMAGES_DIR)
@@ -99,7 +115,7 @@ test: all
 	$(OUT_DIR)/test-nand
 	$(HOSTCC) $(TEST_CFLAGS) $(TEST_LDFLAGS) -o $(OUT_DIR)/test-flash tests/test_flash.c flash.c sha256.c -lfdt -lz
 	$(OUT_DIR)/test-flash $(IMAGES_DIR)/opensbi.itb
-	OUT_DIR="$(OUT_DIR)" HOST_DIR="$(HOST_DIR)" IMAGES_DIR="$(IMAGES_DIR)" $(PYTHON) tests/test_maintenance.py
+	BRIDGE_IMAGE="$(BRIDGE_IMAGE)" OUT_DIR="$(OUT_DIR)" HOST_DIR="$(HOST_DIR)" IMAGES_DIR="$(IMAGES_DIR)" $(PYTHON) tests/test_maintenance.py
 
 # Host-only preview using exactly the same drawing code as the bootloader.
 .PHONY: preview
@@ -112,5 +128,5 @@ $(OUT_DIR)/preview.mp4: tests/preview.c animation.c animation.h | $(OUT_DIR)
 		-crf 16 -movflags +faststart $@
 
 clean:
-	$(RM) $(addprefix $(OUT_DIR)/,payload.bin late.o animation.o handoff.dtbo touch-meta.h srgnboot.bin srgnboot.raw srgnboot.elf srgnboot.map \
-		preview preview.mp4 test-animation test-charge test-charge-display test-payload test-touch test-touch-i2c test-logo test-nand test-flash)
+	$(RM) $(addprefix $(OUT_DIR)/,.layout-* payload.bin late.o animation.o handoff.dtbo touch-meta.h srgnboot.bin srgnboot.raw srgnboot.elf srgnboot.map \
+		preview preview.mp4 test-animation test-charge test-charge-display test-payload test-touch test-touch-i2c test-logo test-logo-spi test-nand test-flash)

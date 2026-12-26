@@ -48,8 +48,19 @@ static void Write(u32 value, uintptr_t addr)
     *r = value;
 }
 
+static void work(void)
+{
+    ticks += 15 * 24000;
+}
+
 int main(void)
 {
+    panel_wait(12, work);
+    assert(ticks == 17 * 24000);
+    panel_wait(18, work);
+    assert(ticks == (17 + 19) * 24000);
+    panel_wait(120, NULL);
+    assert(ticks == (17 + 19 + 121) * 24000);
     u32 palette[256];
     for (unsigned i = 0; i < 256; ++i) palette[i] = i;
     pwm = BIT(5);

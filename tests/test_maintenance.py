@@ -1,5 +1,6 @@
 """Exercise the runtime SPI commands and the self-extracting eGON layout."""
 import gzip
+import importlib.util
 import shutil
 import struct
 import os
@@ -15,14 +16,73 @@ HOST = Path(os.environ.get("HOST_DIR", IMAGES.parent / "host"))
 
 
 class MaintenanceTest(unittest.TestCase):
+    def test_bridge_packer(self):
+        spec = importlib.util.spec_from_file_location("egon", SRC / "boot-common/recovery/egon.py")
+        egon = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(egon)
+        bridge = bytearray(64)
+        bridge[12:20], bridge[24:28], bridge[32:36] = b"EPBRG001", b"WEB1", b"RSC1"
+        for index in (0, 4, 8, 20, 28):
+            bridge[index] = 0x6f
+        image = bytearray(0x1e000)
+        egon.add_rescue(image, 4097, bridge)
+        magic, offset, stored, raw = struct.unpack_from("<4sIII", image, 64)
+        self.assertEqual((magic, offset, raw), (b"RVB1", 4100, 64))
+        self.assertEqual(gzip.decompress(image[offset:offset+stored]), bridge)
+        with self.assertRaises(ValueError):
+            egon.add_rescue(bytearray(0x1e000), 0x1dfff, bridge)
+        with self.assertRaises(ValueError):
+            egon.add_rescue(bytearray(0x1e000), 4097, bridge + bytes(32768))
+        for index in (12, 24, 28, 32):
+            invalid = bridge.copy()
+            invalid[index] ^= 1
+            with self.assertRaises(ValueError):
+                egon.add_rescue(bytearray(0x1e000), 4097, invalid)
+
     def test_pack(self):
         build = Path(os.environ.get("OUT_DIR", SRC / "build"))
         image = (build / "srgnboot.bin").read_bytes()
-        self.assertEqual(len(image), 56 * 1024)
-        self.assertEqual(struct.unpack_from("<4sIII", image, 48), (b"SC8L", len(image), 120 * 1024, 0))
+        bridge = os.environ.get("BRIDGE_IMAGE")
+        self.assertEqual(len(image) % 1024, 0)
+        self.assertLessEqual(len(image), 120 * 1024)
+        self.assertEqual(struct.unpack_from("<4sIII", image, 48),
+                         (b"SC8S" if bridge else b"SC8L", len(image), 120 * 1024, 0))
         start = image.index(b"\x1f\x8b\x08", len((build / "srgnboot.raw").read_bytes()) + 96)
         size, = struct.unpack_from("<I", image, start - 4)
         self.assertEqual(gzip.decompress(image[start:start+size]), (build / "payload.bin").read_bytes())
+        if bridge:
+            magic, offset, stored, raw = struct.unpack_from("<4sIII", image, 64)
+            self.assertEqual(magic, b"RVB1")
+            self.assertEqual(offset, (start + size + 3) & ~3)
+            payload = gzip.decompress(image[offset:offset+stored])
+            self.assertEqual(payload, Path(bridge).read_bytes())
+            self.assertEqual(raw, len(payload))
+            self.assertEqual(payload[32:36], b"RSC1")
+            for j in (0, 4, 8, 20, 28):
+                self.assertEqual(payload[j], 0x6f)
+            self.assertFalse(any(image[offset+stored:]))
+        else:
+            self.assertEqual(len(image), 56 * 1024)
+
+    def test_mode_selection(self):
+        text = (SRC / "main.c").read_text()
+        code = text[text.index("static bool rescue_requested("):text.index("static void rescue_start(")]
+        code = '#include "payload.h"\n#include <assert.h>\n' + code + r"""
+int main(void) {
+    assert(!rescue_requested("model=rescue_reason=boot_failed\ncharge=1\n"));
+    assert(!rescue_requested("extracmd=rescue_reason=ota_pending\n"));
+    assert(!rescue_requested("rescue_reason=\n"));
+    assert(!rescue_requested("rescue_reason="));
+    assert(rescue_requested("platform=srgncity\nrescue_reason=ota_pending\nboot_attempts=0\n"));
+    assert(rescue_requested("rescue_reason=manual\n"));
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as temp:
+            test = Path(temp) / "mode"
+            subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", "-I", SRC, "-x", "c", "-", "-o", test],
+                           input=code, text=True, check=True)
+            subprocess.run([test], check=True)
 
     @unittest.skipUnless(shutil.which("qemu-riscv64"), "requires RISC-V user emulation")
     def test_riscv_unpack(self):
@@ -31,7 +91,13 @@ class MaintenanceTest(unittest.TestCase):
         rows = subprocess.check_output([cross + "nm", "--defined-only", build / "srgnboot.elf"], text=True)
         symbols = {name: int(value, 16) for value, _, name in
                    (line.split(maxsplit=2) for line in rows.splitlines())}
-        data = (build / "payload.bin").read_bytes()
+        cases = [((build / "payload.bin").read_bytes(), [])]
+        if os.environ.get("BRIDGE_IMAGE"):
+            cases.append((Path(os.environ["BRIDGE_IMAGE"]).read_bytes(), ["-DTEST_RESCUE"]))
+        for data, flags in cases:
+            self.verify_riscv(cross, build, symbols, data, flags)
+
+    def verify_riscv(self, cross, build, symbols, data, flags):
         with tempfile.TemporaryDirectory() as temp:
             test = Path(temp) / "unpack"
             subprocess.run([cross + "gcc", "-nostdlib", "-static", "-no-pie", "-mno-relax",
@@ -41,7 +107,7 @@ class MaintenanceTest(unittest.TestCase):
                             f"-DTEST_GP={symbols['__global_pointer$']}",
                             f"-DTEST_PACKED={symbols['__packed']}",
                             f"-DTEST_UNPACK={symbols['falcon_gunzip']}",
-                            SRC / "tests/unpack.S", "-o", test], check=True)
+                            *flags, SRC / "tests/unpack.S", "-o", test], check=True)
             self.assertEqual(subprocess.check_output(["qemu-riscv64", test]), data)
 
     def test_runtime(self):

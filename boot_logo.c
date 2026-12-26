@@ -27,6 +27,11 @@ static bool unpack(const uint8_t *data, unsigned size, uint32_t *dest)
     return true;
 }
 
+enum logo_source boot_logo_decode(const uint8_t *data, unsigned size, uint32_t *dest)
+{
+    return unpack(data, size, dest) ? LOGO_CUSTOM : LOGO_BAD;
+}
+
 enum logo_source boot_logo_unpack(const uint8_t *egon, unsigned expected_offset,
                                   unsigned limit, uint32_t *dest)
 {

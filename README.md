@@ -6,12 +6,16 @@ SRAM 中运行，初始化 DDR2，探测 BMC 维护请求，在正常启动时�
 
 ## 构建
 
-在工作区根目录运行以下命令。默认使用 `buildroot-next/output` 的 RISC-V
-工具链、dtc、zlib、libfdt 和 `ch32-touch.bin`。可用 `IMAGES_DIR` 指定其他
-输出树的镜像目录，或用 `TOUCH_IMAGE` 指定触控固件。产物位于 `packages/srgnboot/build/`。
+在工作区根目录运行以下命令。将 `SRGN` 和 `UOP` 指向两个源码目录。
+`OUT` 指向已构建的 Buildroot 输出树，其中要有 RISC-V 工具链、
+dtc、zlib、libfdt 和 `images/ch32-touch.bin`。也可用 `TOUCH_IMAGE` 指定触控固件。
 
 ```sh
-make -j8 -C packages/srgnboot
+SRGN="$PWD/packages/srgnboot"
+UOP="$PWD/uopbridge"
+OUT="$PWD/buildroot-next/output"
+make -j8 -C "$UOP" BOOT_COMMON="$SRGN/boot-common" CROSS_COMPILE="$OUT/host/bin/riscv64-linux-"
+make -j8 -C "$SRGN" IMAGES_DIR="$OUT/images" BRIDGE_IMAGE="$UOP/bridge-srgncity.bin"
 ```
 
 源码入口为 [main.c](main.c)。若单独取出此目录，使用 GNU RISC-V GCC
@@ -19,21 +23,24 @@ make -j8 -C packages/srgnboot
 
 ```sh
 make -j8 -C packages/srgnboot CROSS_COMPILE=riscv64-linux-gnu- DTC=dtc \
-    ZLIB_DIR=/path/to/zlib LIBFDT_DIR=/path/to/dtc/libfdt
+    ZLIB_DIR=/path/to/zlib LIBFDT_DIR=/path/to/dtc/libfdt BRIDGE_IMAGE=/path/to/bridge-srgncity.bin
 ```
 
 DDR、显示和 CH32 编程的共用源码位于 [boot-common](boot-common/)。
-在已有完整发布镜像的工作树中，`make -j8 -C packages/srgnboot test` 可运行 eGON /
-C8 Logo 边界、充电动画与按键、SPI NAND 模拟、FIT 装载、触控固件、GPIO I²C 及维护协议测试。
+在已有完整发布镜像的工作树中，给上面的首级构建命令加 `test` 运行 eGON、
+SPI0 开机图传输与 C8 解码、充电动画与按键、SPI NAND 模拟、FIT 装载、触控固件、
+GPIO I²C 及维护协议测试。安装了 `qemu-riscv64` 时还会执行实编 SRAM 解压函数，
+分别核对正常程序与救援桥。省略 `BRIDGE_IMAGE` 可构建旧 BMC 使用的 SC8L 首级。
 `make -j8 -C packages/srgnboot preview` 使用主机编译器和 FFmpeg 从
 [animation.c](animation.c) 生成十秒预览 `build/preview.mp4`。
 
 Buildroot 仍提供 `srgnboot` 构建入口。更新发布镜像并重新嵌入 BMC 应用时，
 先在 `buildroot-next/local.mk` 中指定
-`SRGNBOOT_OVERRIDE_SRCDIR = $(abspath $(TOPDIR)/../packages/srgnboot)` 和配套的
-`EPASS_BMC_FIRMWARE_OVERRIDE_SRCDIR`，再从工作区根目录执行以下命令。
+`SRGNBOOT_OVERRIDE_SRCDIR`、`UOPBRIDGE_OVERRIDE_SRCDIR` 和
+`EPASS_BMC_FIRMWARE_OVERRIDE_SRCDIR`，再从工作区根目录依次执行以下命令。
 
 ```sh
+make -j8 -C buildroot-next uopbridge-rebuild
 make -j8 -C buildroot-next srgnboot-rebuild
 make -j8 -C buildroot-next epass-bmc-firmware-rebuild
 ```
@@ -75,7 +82,7 @@ Linux 还需自己的 SPI NAND 型号和 ECC/OOB 定义。使用
 型号只用于显示，未配置或从 FEL 直启时显示 `ArkEPassNext`。BOE 面板默认显示黑底仿 BIOS 画面，
 包括 ePass next、型号、DDR2 容量、SPI1 NAND 型号和 D1s eFuse 的 128 位
 SID 芯片 ID，右上角显示 RHODES megatrends、srgnboot 版本和部门署名。
-完成正常启动镜像加载后，左侧显示三个 FIT 的大小和 OpenSBI 跳转地址。有效的 eGON 自定义图照常显示在
+完成正常启动镜像加载后，左侧显示三个 FIT 的大小和 OpenSBI 跳转地址。有效的自定义开机图显示在
 屏幕中央，上方留给文字。触控板在 I²C 和 SWIO 均未回应时，首级在板子信息下方
 显示 `NO TouchPad!` 和 `Please press key or
 touch to continue........`，随后等待 10 秒再继续启动。
@@ -132,9 +139,29 @@ printk 并继续写入。mixer 提交首个可见原生图层前注销屏幕 con
 点屏失败时 Linux 重新初始化面板。若显示已经启动但设备树交接失败，首级关闭
 背光与扫描，从原始基树重建设备树，再启动内核。
 
-### 随首级读入的 Logo
+### SPI0 开机图
 
-BootROM 通过 SPI0 把组合 eGON 一次读到 SRAM `0x20000`。Logo 是一个最多
+BootROM 通过 SPI0 把统一 eGON 一次读到 SRAM `0x20000`。DDR 就绪后，首级检查
+维护请求和关机充电标志，只有需要显示正常开机图时才通过 [SPI0](logo_spi.c) 取图。
+面板复位拉低时读取压缩数据，释放复位后解码、绘制和刷新缓存。两段固定等待分别
+保证至少 12 和 18 毫秒，后续 Sleep Out 的 120 毫秒仍用于内核预读。充电转开机时
+若面板已亮，先在充电画面仍显示时取图、绘制，然后切换图层。FEL 直启使用默认启动界面。
+
+首级按模拟 SPI NAND 的 `0x13`、`0x0f c0` 和 `0x0b` 顺序读每页，片选间隔
+80 微秒。页号 `0x200` 的前 12 字节为 `LOG1`、压缩长度和压缩数据 CRC32，
+整数为小端 32 位。长度 0 选择默认启动界面。`0x201..0x220` 是 32 个 2 KiB 数据页。
+每个 `0x0b` 响应先返回四字节头。前两字节是全页 CRC32 的低 16 位（小端，
+包含尾部的 `0xff` 填充），第三字节为 0，第四字节为 `0x80 | (页号 - 0x200)`。
+首级校验元数据和每个数据页的帧头，最后再校验压缩图的完整 CRC32。
+
+首轮使用 24 MHz，出错的页最多重取两次，分别额外等待 400 和 1200 微秒。
+重取数据页前先从元数据重新选中图片，核对长度和 CRC32。整轮失败后再等 2 毫秒，
+以 12 MHz 从头重读一次，重试总预算 180 毫秒。超时、校验或解码失败会回退
+到默认启动界面，由首级使用字库和绘图代码生成，无需保存第二张图片。
+正常交接后，Linux 的 `/proc/device-tree/chosen/srgn,boot-logo` 提供两个
+大端 32 位值，依次为本次成功解码的压缩字节数和 CRC32，未使用自定义图时均为 0。
+
+Logo 是一个最多
 65,536 字节的 gzip 成员。解压数据依次为 256 个小端 ARGB8888 色表项
 （alpha 均为 255）及 480 × 480 个 C8 索引，解压后居中绘制到 DDR 帧缓冲。
 色表从 `0x43a00c00` 开始，像素从 `0x43a01000` 开始，行距 720 字节。
@@ -142,18 +169,20 @@ BootROM 通过 SPI0 把组合 eGON 一次读到 SRAM `0x20000`。Logo 是一个�
 把色表写入 `0x05103400`，关掉写窗口并等待一帧后开背光。
 
 硬件使用的 eGON 长度、校验分别位于 `+0x10`、`+0x0c`。srgnboot 自有字段
-自 `+0x30` 起依次为四字节标识 `SC8L`、Logo 偏移、组合长度上界和压缩数据
-的精确字节数。各整数字段均为小端 32 位。独立发行镜像的 Logo 长度为 0；
-普通首级的 Logo 偏移固定为 56 KiB，SRAM 的 BSS 末端存放压缩长度及压缩代码。
-链接和打包阶段均检查最大资产不会进入 `0x3e000..0x40000` 的 8 KiB 栈。
-组合 eGON 的长度向上对齐到 1 KiB，末尾补零。
+自 `+0x30` 起依次为四字节标识 `SC8S`、首级自身总长度、上界 `0x1e000` 和 0。
+`+0x40` 起依次为 `RVB1`、救援 gzip 在文件中的偏移、压缩长度和解压长度。
+各整数字段均为小端 32 位。打包阶段检查全部数据不会进入 `0x3e000..0x40000`
+的 8 KiB 栈。eGON 总长向上对齐到 1 KiB，末尾补零。
 
 BMC 在 `+0x80` 开始的 768 字节区域填入 bootinfo。该区域位于固定入口之后，
-签名和长度位于 `+0x78`。板级信息与 Logo 都计入 BootROM 校验和。
+签名和长度位于 `+0x78`。板级信息随首级一起计入 BootROM 校验和，开机图独立校验。
+旧版 `SC8L` 固定在 56 KiB 的首级末尾拼接开机图，须搭配原版 BMC 使用。
 字段、扩展方式和 Linux 读取入口见[启动说明](../../buildroot-next/README.md#关机充电)。
 
 UART 的 `logo-custom-c8`、`logo-bios-c8`、`logo-bad-bios-c8` 分别表示
 在文字画面中显示自定义图、仅显示文字，以及自定义图无效时仅显示文字。
+`logo-page-ack`、`logo-page-crc`、`logo-image-crc` 分别标记页回执、
+单页校验和整图校验异常。出现重试标记后仍须核对最终的图片来源。
 `stack high-water bytes` 给出正常启动进入 OpenSBI 前观察到的栈占用。
 
 UART3 上电速率为 115200。正常 NAND 启动时，首级在 Linux 镜像就绪后
@@ -181,9 +210,12 @@ UART3 继续输出 `FALCON backlight` 和 `FALCON opensbi`，时间单位是自�
 
 [链接脚本](packed.ld) 将 DDR 初始化、解压器和首级入口留在 SRAM。
 普通首级只在最终链接 SRAM 代码时启用 GCC LTO，DDR 代码仍单独生成可重定位目标文件。
-[打包器](boot-common/recovery/egon.py) 把其余代码和数据压缩到同一份 56 KiB
-eGON 首级内，DDR 就绪后展开到 `0x43000000`。BootROM 一次读入首级和
-最多 64 KiB 自定义 Logo，栈独占顶部 8 KiB。
+[打包器](boot-common/recovery/egon.py) 把正常程序和 USB 桥作为两段独立的 gzip
+放进同一份 eGON 首级。DDR 就绪后，来自 BMC 的独立 `rescue_reason` 字段有值
+时只解压救援段至 `0x41000000`，通过 `+28` 入口用 BootInfo 显示齿轮界面并
+启用 USB 桥。该路径跳过正常程序解压、维护查询、开机图、NAND 和触控更新。
+其余模式只把正常程序解压到 `0x43000000`。原生 FEL 仍由 BMC 暂停模拟 NAND 进入，
+不依赖首级运行。
 
 USB 工具将首级副本标记为 `eGON.FEL`，初始化 DDR 返回 ROM 后写入
 Mostima 信箱，再调用 `0x20064` 进入 [DFU](dfu.c)。无线维护从正常启动入口
